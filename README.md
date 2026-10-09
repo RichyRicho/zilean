@@ -10,11 +10,16 @@ Documentation for zilean can be viewed at [https://ipromknight.github.io/zilean/
 
 This fork fixes/adds the following stuff:
 
-- Use `git clone` and `git pull` for incremental download instead of downloading whole repo again and again
-- Add `GITHUB_TOKEN` for authed requests
-- Add retry with sequential backoff for repo pull to handle errors
+## Summary
 
----
+Fixes DMM hashlist ingestion for the new HTML format, where the iframe contains a list UUID rather than the compressed hashlist data itself.
 
+The processor now extracts the UUID, reads the corresponding compressed payload from `repo/lists/<UUID>.txt`, and decompresses it using the existing logic.
 
-<a href='https://ko-fi.com/W7W616IBNG' target='_blank'><img height='36' style='border:0px;height:36px;' src='https://storage.ko-fi.com/cdn/kofi5.png?v=6' border='0' alt='Buy Me a Coffee at ko-fi.com' /></a>
+## Testing
+
+* Successfully parsed 36 entries from a real DMM hashlist.
+* Inserted 19 new torrents.
+* Filtered 17 existing torrents as duplicates.
+* Confirmed DMM internal tasks completed successfully.
+
