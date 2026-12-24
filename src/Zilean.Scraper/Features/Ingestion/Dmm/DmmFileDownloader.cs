@@ -197,6 +197,7 @@ public class DmmFileDownloader(ILogger<DmmFileDownloader> logger, ZileanConfigur
     private void CopyFilesToDataDirectory(string repoDirectory, string dataDirectory)
     {
         var files = Directory.GetFiles(repoDirectory);
+        var copied = 0;
 
         foreach (var file in files)
         {
@@ -208,9 +209,23 @@ public class DmmFileDownloader(ILogger<DmmFileDownloader> logger, ZileanConfigur
             }
 
             var destPath = Path.Combine(dataDirectory, fileName);
+
+            if (IsAlreadyCopied(new FileInfo(file), new FileInfo(destPath)))
+            {
+                continue;
+            }
+
             File.Copy(file, destPath, true);
+            copied++;
         }
+
+        logger.LogInformation("Copied {Count} new or changed files", copied);
     }
+
+    // A copy keeps the time of its source, and git only touches the files a pull changes: rewriting all of them
+    // at every sync read and wrote more than 600 MB for a handful of new ones
+    private static bool IsAlreadyCopied(FileInfo source, FileInfo copy) =>
+        copy.Exists && copy.Length == source.Length && source.LastWriteTimeUtc <= copy.LastWriteTimeUtc.AddSeconds(1);
 
     private static void EnsureDirectoryIsClean(string directory)
     {
