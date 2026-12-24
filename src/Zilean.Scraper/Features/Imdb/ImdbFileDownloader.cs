@@ -23,6 +23,20 @@ public class ImdbFileDownloader(ILogger<ImdbFileDownloader> logger)
             logger.LogInformation("IMDB data '{Filename}' is older than 6 days, replacing it", fileName);
         }
 
+        try
+        {
+            return await Download(fileName, cancellationToken);
+        }
+        catch (Exception ex) when (File.Exists(_dataFilePath) && !cancellationToken.IsCancellationRequested)
+        {
+            // a failed import stops the whole sync, and an old list is better than no sync
+            logger.LogWarning(ex, "Could not download IMDB data '{Filename}', will use the list already at {TempFile}", fileName, _dataFilePath);
+            return _dataFilePath;
+        }
+    }
+
+    private async Task<string> Download(string fileName, CancellationToken cancellationToken)
+    {
         logger.LogInformation("Downloading IMDB data '{Filename}'", fileName);
 
         var client = CreateHttpClient();
