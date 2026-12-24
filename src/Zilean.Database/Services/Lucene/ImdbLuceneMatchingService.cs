@@ -1,35 +1,75 @@
+using Lucene.Net.Analysis.Standard;
 using Lucene.Net.Documents;
 using Lucene.Net.Index;
 using Lucene.Net.Search;
+using Lucene.Net.Util;
 
 namespace Zilean.Database.Services.Lucene;
 
 public class ImdbLuceneMatchingService(ILogger<ImdbLuceneMatchingService> logger, ZileanConfiguration configuration) : IImdbMatchingService
 {
+    private const string IndexFormat = "1";
+    private const string VersionFile = "zilean.version";
+    private const string TitlesSql =
+            """
+            SELECT
+                "ImdbId",
+                Lower(
+                unaccent(
+                    regexp_replace(
+                        regexp_replace(trim("Title"), '\s+', ' ', 'g'), -- Normalize whitespace
+                        '[^\w\s]', '', 'g' -- Remove non-alphanumeric characters but keep spaces
+                        )
+                    )
+                ) AS "Title",
+                "Adult",
+                "Category",
+                "Year"
+            FROM
+                public."ImdbFiles"
+            WHERE
+                "Category" IN ('tvSeries', 'tvShort', 'tvMiniSeries', 'tvSpecial', 'movie', 'tvMovie')
+            """;
+
+    private static readonly string _indexPath = Path.Combine(AppContext.BaseDirectory, "data", "imdb-index");
+    private static readonly FieldType _yearField = new()
+    {
+        IsStored = true,
+        IsIndexed = true,
+        IsTokenized = false,
+        NumericType = NumericType.INT32,
+        IndexOptions = IndexOptions.DOCS_ONLY,
+    };
+
     private ConcurrentDictionary<string, string?>? _imdbCache;
-    private LuceneSession? _imdbFilesIndex;
+    private FSDirectory? _directory;
     private DirectoryReader? _reader;
     private IndexSearcher? _searcher;
 
     public async Task PopulateImdbData()
     {
-        _imdbFilesIndex = await IndexImdbDocumentsInMemory();
+        await EnsureIndexOnDisk();
+
+        _directory = new NIOFSDirectory(new DirectoryInfo(_indexPath));
+        _reader = DirectoryReader.Open(_directory);
+        _searcher = new(_reader);
         _imdbCache = new();
     }
 
     public void DisposeImdbData()
     {
         _reader?.Dispose();
-        _imdbFilesIndex?.Writer.Dispose();
-        _imdbFilesIndex?.Directory.Dispose();
-        _imdbFilesIndex?.Dispose();
-        _imdbCache.Clear();
+        _directory?.Dispose();
+        _searcher = null;
+        _reader = null;
+        _directory = null;
+        _imdbCache?.Clear();
         _imdbCache = null;
     }
 
     public Task<ConcurrentQueue<TorrentInfo>> MatchImdbIdsForBatchAsync(IEnumerable<TorrentInfo> batch)
     {
-        if (_imdbFilesIndex is null)
+        if (_searcher is null)
         {
             throw new InvalidOperationException("IMDb data has not been loaded yet.");
         }
@@ -51,9 +91,6 @@ public class ImdbLuceneMatchingService(ILogger<ImdbLuceneMatchingService> logger
                 t.Year,
                 t.Category,
             });
-
-        _reader = _imdbFilesIndex.Writer.GetReader(applyAllDeletes: true);
-        _searcher = new(_reader);
 
         Parallel.ForEach(
             groupedByYearAndCategory, parallelOptions, (torrentGroup, _) =>
@@ -197,61 +234,75 @@ public class ImdbLuceneMatchingService(ILogger<ImdbLuceneMatchingService> logger
         combinedQuery.Add(yearQuery, Occur.SHOULD);
     }
 
-    private async Task<LuceneSession> IndexImdbDocumentsInMemory()
+    // The titles only change when the IMDb list is imported again (every 14 days), so the index is kept on disk and
+    // reused until then, instead of being rebuilt in memory for every file that is ingested.
+    private async Task EnsureIndexOnDisk()
     {
-        var luceneSession = LuceneSession.NewInstance();
-
-        logger.LogInformation("Indexing IMDb entries...");
-
         await using var sqlConnection = new NpgsqlConnection(configuration.Database.ConnectionString);
         await sqlConnection.OpenAsync();
 
-        var imdbFiles = sqlConnection.Query<ImdbFile>(
-            """
-            SELECT
-                "ImdbId",
-                Lower(
-                unaccent(
-                    regexp_replace(
-                        regexp_replace(trim("Title"), '\s+', ' ', 'g'), -- Normalize whitespace
-                        '[^\w\s]', '', 'g' -- Remove non-alphanumeric characters but keep spaces
-                        )
-                    )
-                ) AS "Title",
-                "Adult",
-                "Category",
-                "Year"
-            FROM
-                public."ImdbFiles"
-            WHERE
-                "Category" IN ('tvSeries', 'tvShort', 'tvMiniSeries', 'tvSpecial', 'movie', 'tvMovie')
-            """);
+        var version = IndexFormat + "|" + await sqlConnection.ExecuteScalarAsync<string?>(
+            """SELECT "Value"::text FROM public."ImportMetadata" WHERE "Key" = @Key""",
+            new { Key = MetadataKeys.ImdbLastImport });
 
-        foreach (var imdb in imdbFiles)
+        if (IsIndexCurrent(version))
         {
-            var doc = new Document
-            {
-                new StringField(LuceneIndexEntry.ImdbId, imdb.ImdbId, Field.Store.YES),
-                new StringField(LuceneIndexEntry.Title, imdb.Title, Field.Store.YES),
-                new StringField(LuceneIndexEntry.Category, GetCategory(imdb.Category).ToLowerInvariant(), Field.Store.YES),
-                new Int32Field(LuceneIndexEntry.Year, imdb.Year, new FieldType
-                {
-                    IsStored = true,
-                    IsIndexed = true,
-                    IsTokenized = false,
-                    NumericType = NumericType.INT32,
-                    IndexOptions = IndexOptions.DOCS_ONLY,
-                }),
-            };
-
-            luceneSession.Writer.AddDocument(doc);
+            logger.LogInformation("Reusing the IMDb index on disk");
+            return;
         }
 
-        luceneSession.Writer.Flush(triggerMerge: false, applyAllDeletes: false);
+        logger.LogInformation("Indexing IMDb entries...");
 
-        logger.LogInformation("Indexed {Count} IMDb entries", luceneSession.Writer.NumDocs);
+        var buildPath = _indexPath + ".building";
 
-        return luceneSession;
+        if (System.IO.Directory.Exists(buildPath))
+        {
+            System.IO.Directory.Delete(buildPath, true);
+        }
+
+        int count;
+
+        using (var directory = new NIOFSDirectory(new DirectoryInfo(buildPath)))
+        using (var analyzer = new StandardAnalyzer(LuceneVersion.LUCENE_48))
+        using (var writer = new IndexWriter(directory, new(LuceneVersion.LUCENE_48, analyzer)
+        {
+            // keeps the entries in the order they were added, which decides between equal scores
+            MergePolicy = new LogDocMergePolicy(),
+        }))
+        {
+            // unbuffered: one row at a time, not the whole table in memory
+            foreach (var imdb in sqlConnection.Query<ImdbFile>(TitlesSql, buffered: false, commandTimeout: 0))
+            {
+                writer.AddDocument(
+                [
+                    new StringField(LuceneIndexEntry.ImdbId, imdb.ImdbId, Field.Store.YES),
+                    new StringField(LuceneIndexEntry.Title, imdb.Title, Field.Store.YES),
+                    new StringField(LuceneIndexEntry.Category, GetCategory(imdb.Category).ToLowerInvariant(), Field.Store.YES),
+                    new Int32Field(LuceneIndexEntry.Year, imdb.Year, _yearField),
+                ]);
+            }
+
+            writer.Commit();
+            count = writer.NumDocs;
+        }
+
+        // the marker is written last: an index without it is an unfinished one and is built again
+        await File.WriteAllTextAsync(Path.Combine(buildPath, VersionFile), version);
+
+        if (System.IO.Directory.Exists(_indexPath))
+        {
+            System.IO.Directory.Delete(_indexPath, true);
+        }
+
+        System.IO.Directory.Move(buildPath, _indexPath);
+
+        logger.LogInformation("Indexed {Count} IMDb entries", count);
+    }
+
+    private static bool IsIndexCurrent(string version)
+    {
+        var marker = Path.Combine(_indexPath, VersionFile);
+        return File.Exists(marker) && File.ReadAllText(marker) == version;
     }
 
     private static string GetCategory(string? imdbCategory) =>

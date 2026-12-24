@@ -8,7 +8,13 @@ Newly added is the ability for Zilean to scrape from your running Zurg instance,
 
 Documentation for zilean can be viewed at [https://ipromknight.github.io/zilean/](https://ipromknight.github.io/zilean/)
 
-This fork fixes/adds the following stuff:
+The `low-memory` branch (this fork) changes three things:
+
+- The IMDb title index is kept on disk (`data/imdb-index`) and reused until the titles are imported again, instead of being rebuilt in memory for every ingested file. Matching is unchanged.
+- The IMDb title list is really downloaded again, every 7 days. Before, the first copy was kept forever.
+- The image is built by GitHub and kept at `ghcr.io/richyricho/zilean`.
+
+The fork it is based on fixes/adds the following stuff:
 
 - Use `git clone` and `git pull` for incremental download instead of downloading whole repo again and again
 - Add `GITHUB_TOKEN` for authed requests

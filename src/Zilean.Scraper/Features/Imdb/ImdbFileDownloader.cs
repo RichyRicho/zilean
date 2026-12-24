@@ -13,32 +13,34 @@ public class ImdbFileDownloader(ILogger<ImdbFileDownloader> logger)
     {
         if (File.Exists(_dataFilePath))
         {
-            var fileInfo = new FileInfo(_dataFilePath);
-            if (fileInfo.CreationTimeUtc <= DateTime.UtcNow.AddDays(30))
+            // just under the 7 days between imports, so each import gets a new list
+            if (File.GetLastWriteTimeUtc(_dataFilePath) > DateTime.UtcNow.AddDays(-6))
             {
                 logger.LogInformation("IMDB data '{Filename}' already exists at {TempFile}. Will use records in that for import.", fileName, _dataFilePath);
                 return _dataFilePath;
             }
 
-            logger.LogInformation("IMDB data '{Filename}' is older than 30 days, deleting", fileName);
-            File.Delete(_dataFilePath);
+            logger.LogInformation("IMDB data '{Filename}' is older than 6 days, replacing it", fileName);
         }
 
         logger.LogInformation("Downloading IMDB data '{Filename}'", fileName);
 
         var client = CreateHttpClient();
-        var response = await client.GetAsync($"{fileName}.gz", cancellationToken);
+        var response = await client.GetAsync($"{fileName}.gz", HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         response.EnsureSuccessStatusCode();
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         await using var gzipStream = new GZipStream(stream, CompressionMode.Decompress);
-        await using var fileStream = File.Create(_dataFilePath);
+        // the list in place stays until the new one is complete
+        var partPath = _dataFilePath + ".part";
+        await using var fileStream = File.Create(partPath);
 
         await gzipStream.CopyToAsync(fileStream, cancellationToken);
 
         logger.LogInformation("Downloaded IMDB data '{Filename}' to {TempFile}", fileName, _dataFilePath);
 
         fileStream.Close();
+        File.Move(partPath, _dataFilePath, true);
         return _dataFilePath;
     }
 

@@ -13,9 +13,9 @@ public class ImdbMetadataLoader(ImdbFileDownloader downloader, ImdbFileProcessor
                 if (imdbLastImport is not null)
                 {
                     logger.LogInformation("Last import date: {LastImportDate}", imdbLastImport.OccuredAt);
-                    if (DateTime.UtcNow - imdbLastImport.OccuredAt < TimeSpan.FromDays(14))
+                    if (DateTime.UtcNow - imdbLastImport.OccuredAt < TimeSpan.FromDays(7))
                     {
-                        logger.LogInformation("Imdb Records import is not required as last import was less than 14 days ago");
+                        logger.LogInformation("Imdb Records import is not required as last import was less than 7 days ago");
                         return 0;
                     }
                 }
